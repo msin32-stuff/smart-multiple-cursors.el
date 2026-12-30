@@ -141,14 +141,17 @@
 ;; ## Unknown commands
 
 ;; Multiple-cursors uses two lists of commands to know what to do: the run-once list
-;; and the run-for-all list. It comes with a set of defaults, but it would be beyond silly
-;; to try and include all the known Emacs commands.
+;; and the run-for-all list. It comes with a set of defaults. For a command on
+;; neither list it guesses, from what the command did at the real cursor and from
+;; its name and definition, and runs it once when unsure.
 
-;; So that's why multiple-cursors occasionally asks what to do about a command. It will
-;; then remember your choice by saving it in `~/.emacs.d/.mc-lists.el`. You can change
-;; the location with:
+;; `mc/explain-last-command' shows why. `mc/run-last-command-for-all' and
+;; `mc/remember-last-command-as-once' correct a guess, and remember that in
+;; `~/.emacs.d/.mc-lists.el'. You can change the location with:
 
 ;;     (setq mc/list-file "/my/preferred/file")
+
+;; See the README for the options and for the cases the guess gets wrong.
 
 ;; ## Known limitations
 

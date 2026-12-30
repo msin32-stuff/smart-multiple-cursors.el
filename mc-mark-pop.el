@@ -8,8 +8,12 @@
 to the popped mark."
   (interactive)
   ;; If the mark happens to be at the current point, just pop that one off.
-  (while (eql (mark) (point))
-    (pop-mark))
+  ;; Try each entry once: with an empty mark ring, or one where every mark is
+  ;; at point, popping forever never finds a different one.
+  (let ((tries (length mark-ring)))
+    (while (and (> tries 0) (eql (mark) (point)))
+      (pop-mark)
+      (setq tries (1- tries))))
   (mc/create-fake-cursor-at-point)
   (exchange-point-and-mark)
   (pop-mark)

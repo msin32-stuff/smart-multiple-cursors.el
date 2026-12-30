@@ -49,6 +49,14 @@
  (setq set-mark-default-inactive nil)
  (deactivate-mark)
  (setq mc/cmds-to-run-for-all nil)
- (setq mc/cmds-to-run-once nil))
+ (setq mc/cmds-to-run-once nil)
+ ;; The "Unknown command" scenarios were written for the ask-me behaviour.
+ ;; Treating every score as weak, and asking, gives it back.
+ ;; heuristics.feature opts into the defaults.
+ (setq mc/heuristic-confidence-threshold most-positive-fixnum
+       mc/weak-heuristic-action 'prompt
+       mc/always-run-once nil
+       mc/always-run-for-all nil
+       mc--last-decision nil))
 
 (After)

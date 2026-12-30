@@ -30,7 +30,7 @@ TLDR: *I am still maintaining this package*, but I am no longer crowdsourcing a 
 
 I highly recommend installing multiple-cursors through `package.el`.
 
-It's available on [MELPA](http://melpa.org/), [MELPA Stable](http://stable.melpa.org) and
+It's available on [MELPA](http://melpa.org/), [MELPA Stable](http://stable.melpa.org) and 
 [NonGNU ELPA](https://elpa.nongnu.org/nongnu/multiple-cursors.html) (enabled by default
 from Emacs 28 onwards):
 
@@ -166,7 +166,7 @@ You can [watch an intro to multiple-cursors at Emacs Rocks](http://emacsrocks.co
 - If you would like to keep the global bindings clean, and get custom keybindings
   when the region is active, you can try [region-bindings-mode](https://github.com/fgallina/region-bindings-mode).
 
-- There is a special hook that is run when the mode is disabled
+- There is a special hook that is run when the mode is diabled
   (which is equivalent to the number of cursors going back to 1):
   `multiple-cursors-mode-disabled-hook`
 
@@ -188,21 +188,79 @@ Or you can do like me and find an unused, but less convenient, binding:
 ## Unknown commands
 
 Multiple-cursors uses two lists of commands to know what to do: the run-once list
-and the run-for-all list. It comes with a set of defaults, but it would be beyond silly
-to try and include all the known Emacs commands.
+and the run-for-all list. It comes with a set of defaults, and anything you have
+put on your own lists is respected. For a command that is on neither list, it
+makes an educated guess instead of asking.
 
-So that's why multiple-cursors occasionally asks what to do about a command. It will
-then remember your choice by saving it in `~/.emacs.d/.mc-lists.el`. You can change
-the location with:
+The command always runs for the real cursor first. Then the guess is scored from:
+
+* **What it just did.** An edit, motion or new region at point says "all
+  cursors". Changing windows, buffers, modes or narrowing, saving, scrolling,
+  writing to another buffer, or editing text away from the cursor says "once".
+* **What can be read off it.** Words in its name, its `interactive` spec, its
+  symbol properties and the functions it calls.
+
+If the score is too close to zero to trust, the command runs once. This is the
+safe choice: you can see what it did, and then apply it to the other cursors.
+
+| Command                              | Description                                                       |
+|--------------------------------------|-------------------------------------------------------------------|
+| `mc/explain-last-command`            | Shows the decision on the last guessed command, with the evidence. |
+| `mc/run-last-command-for-all`        | It ran once but should not have: apply it to the other cursors, and remember that. |
+| `mc/remember-last-command-as-once`   | It ran for all but should not have: remember to run it once. (`undo` reverts the edit.) |
+
+Guesses are not saved; only your corrections are. They go to
+`~/.emacs.d/.mc-lists.el`, which you can also edit by hand. You can change the
+location with:
 
     (setq mc/list-file "/my/preferred/file")
 
 NB! Make sure to do so before requiring multiple-cursors.
 
-It is possible to set multiple-cursors to "run-for-all" for every
-command except for those that are listed in `mc/cmds-to-run-once`. To
-enable this set `mc/always-run-for-all` to non-nil. Add commands to be
-run once to `mc/cmds-to-run-once` in ".mc-lists.el".
+### Options
+
+| Variable                             | Default | Description                                                   |
+|--------------------------------------|---------|---------------------------------------------------------------|
+| `mc/always-run-once`                 | `nil`   | Don't guess: run every unlisted command once. Wins over the next one. |
+| `mc/always-run-for-all`              | `nil`   | Don't guess: run every unlisted command for all cursors.      |
+| `mc/weak-heuristic-action`           | `once`  | When unsure: `once`, `all`, or `prompt` (ask and remember).   |
+| `mc/heuristic-confidence-threshold`  | `2.0`   | How far from zero a score must be before it is trusted.       |
+| `mc/heuristic-local-lines`           | `10`    | How far an edit may reach and still count as local.           |
+| `mc/heuristic-announce`              | `weak`  | Report guesses in the echo area: `nil`, `weak` or `t`.        |
+
+To be asked about every unlisted command, as before:
+
+    (setq mc/heuristic-confidence-threshold most-positive-fixnum
+          mc/weak-heuristic-action 'prompt)
+
+### When the guess is wrong
+
+It is a guess, and these are the known ways it fails:
+
+* **A jump that looks like a motion.** A command that moves to a fixed place
+  with `goto-char` and a search, without setting the mark, runs for all cursors,
+  which then pile up on one spot.
+* **Nothing to see at the real cursor.** A command that does nothing where the
+  real cursor is, or acts later (timers, processes), has to be judged by its name
+  and code. If those say little, it runs once.
+* **Commands that depend on context.** Only the real cursor's run is observed. A
+  command that does one thing on a link and another on a word is judged by where
+  the real cursor happens to be, so the other cursors may take the other branch.
+* **Side effects you cannot see.** Changes to variables or registers leave no
+  trace to observe. `copy-to-register` for all cursors overwrites one register
+  several times.
+* **Per-cursor commands with a global side.** One that edits far from the cursor
+  (say, adds a declaration at the top of the file), writes only to another
+  buffer, or also opens a window, runs once.
+* **Prompts.** A command that asks for input and runs for all cursors asks once
+  per cursor. `C-g` stops it; the cursors not yet handled are left alone.
+* **A short rewrite with one other cursor.** With a single other cursor on the
+  line next to yours, a command that only *inserts* text on every line of a
+  small block runs twice.
+
+The same command is judged afresh each time, so it can be treated differently
+depending on what it did. If that bothers you for a particular command, put it
+on a list.
 
 ## Known limitations
 

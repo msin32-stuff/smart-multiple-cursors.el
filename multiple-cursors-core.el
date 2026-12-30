@@ -27,6 +27,7 @@
 
 (require 'cl-lib)
 (require 'rect)
+(require 'mc-heuristics)
 
 (defface mc/cursor-face
   '((t (:inverse-video t)))
@@ -82,8 +83,9 @@ rendered or shift text."
     `(let ((,cs (mc/store-current-state-in-overlay
                  (make-overlay (point) (point) nil nil t))))
        (overlay-put ,cs 'type 'original-cursor)
-       (save-excursion ,@forms)
-       (mc/pop-state-from-overlay ,cs))))
+       (unwind-protect
+           (save-excursion ,@forms)
+         (mc/pop-state-from-overlay ,cs)))))
 
 (defun mc--compare-by-overlay-start (o1 o2)
   (< (overlay-start o1) (overlay-start o2)))
@@ -288,6 +290,8 @@ makes sense for fake cursors."
   (when deactivate-mark (deactivate-mark)))
 
 (defvar mc--executing-command-for-fake-cursor nil)
+(defvar mc--quit-requested nil
+  "Set when the user quit while a command ran for a fake cursor.")
 
 (defun mc/execute-command-for-fake-cursor (cmd cursor)
   (defvar annoying-arrows-mode)
@@ -298,9 +302,14 @@ makes sense for fake cursors."
         (smooth-scroll-margin 0))
     (mc/add-fake-cursor-to-undo-list
      (mc/pop-state-from-overlay cursor)
-     (ignore-errors
-       (mc/execute-command cmd)
-       (mc/create-fake-cursor-at-point id)))))
+     (condition-case nil
+         (ignore-errors
+           (mc/execute-command cmd)
+           (mc/create-fake-cursor-at-point id))
+       ;; C-g at a prompt: keep this cursor and leave the rest alone.  Letting
+       ;; the quit escape would lose it and drop us from `post-command-hook'.
+       (quit (setq mc--quit-requested t)
+             (mc/create-fake-cursor-at-point id))))))
 
 (defun mc/execute-command-for-all-fake-cursors (cmd)
   "Calls CMD interactively for each cursor.
@@ -308,12 +317,16 @@ It works by moving point to the fake cursor, setting
 up the proper environment, and then removing the cursor.
 After executing the command, it sets up a new fake
 cursor with updated info."
+  (setq mc--quit-requested nil)
   (mc/save-excursion
    (mc/save-window-scroll
     (mc/for-each-fake-cursor
-     (save-excursion
-       (mc/execute-command-for-fake-cursor cmd cursor)))))
-  (mc--reset-read-prompts))
+     (unless mc--quit-requested
+       (save-excursion
+         (mc/execute-command-for-fake-cursor cmd cursor))))))
+  (mc--reset-read-prompts)
+  (when mc--quit-requested
+    (message "[mc] quit: %s was not run for the remaining cursors" cmd)))
 
 (defun mc/execute-command-for-all-cursors (cmd)
   "Calls CMD interactively for the real cursor and all fakes."
@@ -388,6 +401,14 @@ which action is being undone."
   :type '(boolean)
   :group 'multiple-cursors)
 
+(defcustom mc/always-run-once nil
+  "Disables heuristics and always executes commands only for the real cursor.
+This is the safe but not powerful option, as it will run every
+command only once unless explicitly listed in `mc/cmds-to-run-for-all'.
+Takes precedence over `mc/always-run-for-all'."
+  :type '(boolean)
+  :group 'multiple-cursors)
+
 (defcustom mc/always-repeat-command nil
   "Disables confirmation for `mc/repeat-command' command."
   :type '(boolean)
@@ -442,6 +463,13 @@ which action is being undone."
                                      rrm/switch-to-multiple-cursors
                                      mc-hide-unmatched-lines-mode
                                      mc/repeat-command
+                                     mc/mark-all-in-region
+                                     mc/mark-all-in-region-regexp
+                                     mc/vertical-align
+                                     mc/vertical-align-with-space
+                                     mc/explain-last-command
+                                     mc/run-last-command-for-all
+                                     mc/remember-last-command-as-once
                                      hum/keyboard-quit
                                      hum/unhide-invisible-overlays
                                      save-buffer
@@ -574,6 +602,7 @@ which action is being undone."
 
 (defun mc/prompt-for-inclusion-in-whitelist (original-command)
   "Asks the user, then adds the command either to the once-list or the all-list."
+  (interactive (list this-command))
   (let ((all-p (y-or-n-p (format "Do %S for all cursors?" original-command))))
     (if all-p
         (add-to-list 'mc/cmds-to-run-for-all original-command)
@@ -590,6 +619,111 @@ which action is being undone."
   "Used to store the original command being run.")
 (make-variable-buffer-local 'mc--this-command)
 
+;; --- Deciding what to do with commands that are on neither list ---
+
+(defun mc--listed-verdict (cmd)
+  "Return `all' or `once' if the lists or options settle CMD, else nil.
+The run-once lists win over the run-for-all lists."
+  (cond ((or (memq cmd mc--default-cmds-to-run-once)
+             (memq cmd mc/cmds-to-run-once))
+         'once)
+        ((or (memq cmd mc--default-cmds-to-run-for-all)
+             (memq cmd mc/cmds-to-run-for-all))
+         'all)
+        (mc/always-run-once 'once)
+        (mc/always-run-for-all 'all)))
+
+(defun mc/should-run-for-all-heuristic-p (cmd &optional m-x)
+  "Heuristic to determine if CMD should run for all cursors.
+CMD must just have run for the real cursor.  M-X is non-nil when
+it was started with `execute-extended-command'.  Only prompts when
+the score is weak and `mc/weak-heuristic-action' is `prompt'."
+  (let* ((decision (mc/heuristic-judge cmd m-x))
+         (verdict (plist-get decision :verdict))
+         (run-for-all
+          (pcase verdict
+            ('all t)
+            ('once nil)
+            (_ (pcase mc/weak-heuristic-action
+                 ('all t)
+                 ('prompt (mc/prompt-for-inclusion-in-whitelist cmd))
+                 (_ nil))))))
+    (setq mc--last-decision decision)
+    (when (and (or (eq mc/heuristic-announce t)
+                   (and (eq mc/heuristic-announce 'weak)
+                        (eq verdict 'weak)
+                        (not (eq mc/weak-heuristic-action 'prompt))))
+               (not (current-message)))
+      (message "[mc] ran %s %s%s"
+               cmd
+               (if run-for-all "for all cursors" "once")
+               (if (eq verdict 'weak) " (unsure, see M-x mc/explain-last-command)" "")))
+    run-for-all))
+
+(defun mc--command-runs-for-all-p (cmd &optional m-x)
+  "Non-nil if CMD, just run for the real cursor, should run for the others."
+  ;; lazy-load the user's list file
+  (mc/load-lists)
+  (pcase (mc--listed-verdict cmd)
+    ('all t)
+    ('once nil)
+    (_ (mc/should-run-for-all-heuristic-p cmd m-x))))
+
+(defun mc--watch-command (cmd)
+  "Take a snapshot before CMD runs, if the heuristic will have to judge it."
+  (mc/heuristic-release)
+  (when (and (symbolp cmd) (commandp cmd))
+    (mc/load-lists)
+    (when (or (eq cmd 'execute-extended-command)
+              (not (mc--listed-verdict (intern (symbol-name cmd)))))
+      (mc/heuristic-prepare cmd))))
+
+(defun mc--watch-extended-command (cmd &rest _)
+  "Take a fresh snapshot when M-x is about to call CMD."
+  (when (and mc--snapshot
+             (not mc--executing-command-for-fake-cursor)
+             (eq (mc--snapshot-command mc--snapshot) 'execute-extended-command)
+             (not (eq cmd 'execute-extended-command))
+             (eq (current-buffer) (mc--snapshot-buffer mc--snapshot)))
+    (mc/heuristic-prepare cmd)))
+(advice-add 'command-execute :before #'mc--watch-extended-command)
+
+(defun mc--forget-from-lists (cmd)
+  (setq mc/cmds-to-run-once (delq cmd mc/cmds-to-run-once)
+        mc/cmds-to-run-for-all (delq cmd mc/cmds-to-run-for-all)))
+
+(defun mc--last-judged-command ()
+  (or (plist-get mc--last-decision :command)
+      (user-error "[mc] the heuristic has not judged any command yet")))
+
+(defun mc/run-last-command-for-all ()
+  "Apply the last heuristically judged command to the other cursors.
+Use this when a command was run once but should not have been.  The
+choice is remembered in `mc/list-file'."
+  (interactive)
+  (let ((cmd (mc--last-judged-command))
+        (already (eq (plist-get mc--last-decision :verdict) 'all)))
+    (mc/load-lists)
+    (mc--forget-from-lists cmd)
+    (add-to-list 'mc/cmds-to-run-for-all cmd)
+    (mc/save-lists)
+    (unless already
+      ;; running CMD sets `this-command'; if that leaked, the M-x advice would
+      ;; take CMD for the command just run and apply it a second time
+      (let ((this-command this-command))
+        (mc/execute-command-for-all-fake-cursors cmd))
+      (plist-put mc--last-decision :verdict 'all))))
+
+(defun mc/remember-last-command-as-once ()
+  "Always run the last heuristically judged command only once from now on."
+  (interactive)
+  (let ((cmd (mc--last-judged-command)))
+    (mc/load-lists)
+    (mc--forget-from-lists cmd)
+    (add-to-list 'mc/cmds-to-run-once cmd)
+    (mc/save-lists)
+    (message "[mc] %s will run once from now on" cmd)))
+
 (defun mc/make-a-note-of-the-command-being-run ()
   "Used with pre-command-hook to store the original command being run.
 Since that cannot be reliably determined in the post-command-hook.
@@ -602,7 +736,14 @@ not be recognized through the command-remapping lookup."
     (let ((cmd (or (command-remapping this-original-command)
                    this-original-command)))
       (setq mc--this-command (and (not (eq cmd 'god-mode-self-insert))
-                                  cmd)))))
+                                  cmd))
+      ;; answers cached for a command that ran once must not leak into the next
+      (mc--reset-read-prompts)
+      ;; an error here would make Emacs drop the whole hook
+      (condition-case-unless-debug err
+          (mc--watch-command mc--this-command)
+        (error (message "[mc] could not inspect %s: %s"
+                        mc--this-command (error-message-string err)))))))
 
 (defun mc/execute-this-command-for-all-cursors ()
   "Wrap around `mc/execute-this-command-for-all-cursors-1' to protect hook."
@@ -618,14 +759,17 @@ not be recognized through the command-remapping lookup."
 (advice-add 'execute-kbd-macro :around #'mc--skip-fake-cursors)
 (defun mc--skip-fake-cursors (orig-fun &rest args)
   (unless mc--executing-command-for-fake-cursor
-    (apply orig-fun args)))
+    (unwind-protect
+        (apply orig-fun args)
+      ;; Set afterwards: the macro's own commands reset the flag.
+      (setq mc--ran-keyboard-macro t))))
 
 (defun mc/execute-this-command-for-all-cursors-1 ()
   "Used with post-command-hook to execute supported commands for all cursors.
 
 It uses two lists of commands to know what to do: the run-once
 list and the run-for-all list. If a command is in neither of these lists,
-it will prompt for the proper action and then save that preference.
+`mc/should-run-for-all-heuristic-p' decides.
 
 Some commands are so unsupported that they are even prevented for
 the original cursor, to inform about the lack of support."
@@ -664,13 +808,9 @@ the original cursor, to inform about the lack of support."
                 (mc/load-lists)
 
                 (when (and original-command
-                           (not (memq original-command mc--default-cmds-to-run-once))
-                           (not (memq original-command mc/cmds-to-run-once))
-                           (or mc/always-run-for-all
-                               (memq original-command mc--default-cmds-to-run-for-all)
-                               (memq original-command mc/cmds-to-run-for-all)
-                               (mc/prompt-for-inclusion-in-whitelist original-command)))
-                  (mc/execute-command-for-all-fake-cursors original-command))))))))))
+                           (mc--command-runs-for-all-p original-command))
+                  (mc/execute-command-for-all-fake-cursors original-command))))))))
+    (mc/heuristic-release)))
 
 (defun mc/remove-fake-cursors ()
   "Remove all fake cursors.
@@ -785,6 +925,7 @@ They are temporarily disabled when multiple-cursors are active.")
     (remove-hook 'post-command-hook #'mc/execute-this-command-for-all-cursors t)
     (remove-hook 'pre-command-hook #'mc/make-a-note-of-the-command-being-run t)
     (setq mc--this-command nil)
+    (mc/heuristic-release)
     (mc--maybe-set-killed-rectangle)
     (mc/remove-fake-cursors)
     (mc/enable-temporarily-disabled-minor-modes)
@@ -848,18 +989,13 @@ from being executed if in multiple-cursors-mode."
 
 (advice-add 'execute-extended-command :after #'mc--execute-extended-command-for-all-cursors)
 (defun mc--execute-extended-command-for-all-cursors (&rest _)
-  (when multiple-cursors-mode
-    (unless (or mc/always-run-for-all
-                (not (symbolp this-command))
-                (memq this-command mc/cmds-to-run-for-all)
-                (memq this-command mc/cmds-to-run-once)
-                (memq this-command mc--default-cmds-to-run-for-all)
-                (memq this-command mc--default-cmds-to-run-once))
-      (mc/prompt-for-inclusion-in-whitelist this-command))
-    (when (or mc/always-run-for-all
-              (memq this-command mc/cmds-to-run-for-all)
-              (memq this-command mc--default-cmds-to-run-for-all))
-      (mc/execute-command-for-all-fake-cursors this-command))))
+  (when (and multiple-cursors-mode
+             (symbolp this-command)
+             (not (eq this-command 'execute-extended-command))
+             (not (get this-command 'mc--unsupported))
+             (mc--command-runs-for-all-p this-command t))
+    (mc/execute-command-for-all-fake-cursors this-command))
+  (mc/heuristic-release))
 
 (defcustom mc/list-file (locate-user-emacs-file ".mc-lists.el")
   "The position of the file that keeps track of your preferences
