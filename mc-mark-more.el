@@ -365,7 +365,7 @@ matching the currently active region."
 (defun mc/mark-all-like-this ()
   "Find and mark all the parts of the buffer matching the currently active region"
   (interactive)
-  (unless (and (region-active-p) (/= (point) (mark)))
+  (unless (region-active-p)
     (error "Mark a region to match first."))
   (mc/remove-fake-cursors)
   (let ((master (point))
@@ -375,7 +375,7 @@ matching the currently active region."
     (mc/save-excursion
      (goto-char 0)
      (while (search-forward-regexp re nil t)
-       (push-mark (match-beginning 0) t)
+       (push-mark (match-beginning 0))
        (when point-first (exchange-point-and-mark))
        (unless (= master (point))
          (mc/create-fake-cursor-at-point))
@@ -422,7 +422,7 @@ matching the currently active region."
         (goto-char beg)
 	(let ((lastmatch))
           (while (search-forward search end t)
-            (push-mark (match-beginning 0) t)
+            (push-mark (match-beginning 0))
             (mc/create-fake-cursor-at-point)
 	    (setq lastmatch t))
           (unless lastmatch
@@ -447,7 +447,7 @@ matching the currently active region."
         (let ((lastmatch))
           (while (and (< (point) end) ; can happen because of (forward-char)
                       (search-forward-regexp search end t))
-            (push-mark (match-beginning 0) t)
+            (push-mark (match-beginning 0))
             (mc/create-fake-cursor-at-point)
             (setq lastmatch (point))
             (when (= (point) (match-beginning 0))
